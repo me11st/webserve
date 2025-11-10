@@ -1,0 +1,10 @@
+{
+    "files.associations": {
+        "string": "cpp",
+        "iostream": "cpp",
+        "vector": "cpp",
+        "cstring": "cpp",
+        "cerrno": "cpp",
+        "map": "cpp"
+    }
+}
