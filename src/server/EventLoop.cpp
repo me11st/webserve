@@ -1,5 +1,7 @@
 #include "server/EventLoop.hpp"
 #include "server/Server.hpp"
+#include "http/HttpParser.hpp"
+#include "http/HttpResponse.hpp"
 
 #include <vector>
 #include <map>
@@ -18,6 +20,7 @@
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <sstream>
 
 EventLoop::EventLoop() {}
 EventLoop::~EventLoop() {}
@@ -40,6 +43,9 @@ static bool setNonBlocking(int fd) {
 void EventLoop::run() {
     std::vector<struct pollfd> fds;
     std::map<int, std::string> clientRoots; // map client fd -> root path
+    std::map<int, HttpParser> parsers;
+    std::map<int, std::string> outBuffers;
+    std::map<int, bool> readyToWrite;
 
     // initialize pollfds with all listening sockets
     for (size_t i = 0; i < _listen_fds.size(); ++i) {
@@ -83,6 +89,9 @@ void EventLoop::run() {
                     // map client to the server root associated with this listener
                     Server *srv = _listen_map[fd];
                     if (srv) clientRoots[client] = srv->getRoot();
+                    parsers[client] = HttpParser();
+                    outBuffers[client] = std::string();
+                    readyToWrite[client] = false;
                 }
             } else {
                 int cfd = fd;
@@ -93,26 +102,60 @@ void EventLoop::run() {
                         // client closed or error
                         close(cfd);
                         clientRoots.erase(cfd);
+                        parsers.erase(cfd);
+                        outBuffers.erase(cfd);
+                        readyToWrite.erase(cfd);
                         fds.erase(fds.begin() + i);
                         --i;
                         continue;
                     }
+                    std::string data(buf, n);
+                    HttpParser &parser = parsers[cfd];
+                    bool complete = parser.feed(data);
+                    if (!complete)
+                        continue;
 
-                    // Very naive: always respond with root/index.html
-                    std::string indexPath = clientRoots[cfd];
-                    if (indexPath.empty()) indexPath = "./www/";
-                    if (indexPath[indexPath.size()-1] != '/') indexPath += '/';
-                    indexPath += "index.html";
+                    HttpRequest req = parser.getRequest();
+
+                    // Very naive: always respond with root/index.html for now
+                    std::string root = clientRoots[cfd];
+                    if (root.empty()) root = "./www/";
+                    if (root[root.size()-1] != '/') root += '/';
+
+                    std::string reqPath = req.getPath();
+                    if (reqPath.empty()) reqPath = "/";
+                    if (reqPath.find("..") != std::string::npos) {
+                        HttpResponse resp;
+                        std::string forbidden = "<html><body><h1>403 Forbidden</h1></body></html>";
+                        resp.setStatus(403, "Forbidden");
+                        resp.setHeader("Connection", "close");
+                        resp.setBody(forbidden);
+                        std::ostringstream bodyLen;
+                        bodyLen << resp.getBodySize();
+                        resp.setHeader("Content-Length", bodyLen.str());
+                        outBuffers[cfd] = resp.toString();
+                        readyToWrite[cfd] = true;
+                        fds[i].events = POLLIN | POLLOUT;
+                        continue;
+                    }
+
+                    if (reqPath == "/")
+                        reqPath = "/index.html";
+
+                    if (!reqPath.empty() && reqPath[0] == '/')
+                        reqPath = reqPath.substr(1);
+
+                    std::string indexPath = root + reqPath;
 
                     std::string body;
-                    // load file into body
                     int ofd = open(indexPath.c_str(), O_RDONLY);
+                    HttpResponse resp;
+
                     if (ofd < 0) {
                         std::string notfound = "<html><body><h1>404 Not Found</h1></body></html>";
-                        char header[256];
-                        int hlen = snprintf(header, sizeof(header), "HTTP/1.1 404 Not Found\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n", notfound.size());
-                        send(cfd, header, hlen, 0);
-                        send(cfd, notfound.c_str(), notfound.size(), 0);
+                        resp.setStatus(404, "Not Found");
+                        resp.setHeader("Connection", "close");
+                        resp.setBody(notfound);
                     } else {
                         struct stat st;
                         if (fstat(ofd, &st) == 0) {
@@ -121,23 +164,46 @@ void EventLoop::run() {
                             (void)rr;
                         }
                         close(ofd);
-
-                        char header[256];
-                        int hlen = snprintf(header, sizeof(header), "HTTP/1.1 200 OK\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n", body.size());
-                        send(cfd, header, hlen, 0);
-                        if (!body.empty()) send(cfd, body.c_str(), body.size(), 0);
+                        resp.setStatus(200, "OK");
+                        resp.setHeader("Connection", "close");
+                        resp.setBody(body);
                     }
 
-                    // close after response (no keep-alive in this scaffold)
-                    close(cfd);
-                    clientRoots.erase(cfd);
-                    fds.erase(fds.begin() + i);
-                    --i;
+                    // Ensure Content-Length is correct (body only)
+                    std::ostringstream bodyLen;
+                    bodyLen << resp.getBodySize();
+                    resp.setHeader("Content-Length", bodyLen.str());
+
+                    outBuffers[cfd] = resp.toString();
+                    readyToWrite[cfd] = true;
+                    fds[i].events = POLLIN | POLLOUT;
                 } else if (fds[i].revents & (POLLHUP | POLLERR)) {
                     close(cfd);
                     clientRoots.erase(cfd);
+                    parsers.erase(cfd);
+                    outBuffers.erase(cfd);
+                    readyToWrite.erase(cfd);
                     fds.erase(fds.begin() + i);
                     --i;
+                } else if (fds[i].revents & POLLOUT) {
+                    if (!readyToWrite[cfd] || outBuffers[cfd].empty()) {
+                        fds[i].events = POLLIN;
+                        continue;
+                    }
+                    ssize_t sent = send(cfd, outBuffers[cfd].c_str(), outBuffers[cfd].size(), 0);
+                    if (sent > 0) {
+                        outBuffers[cfd].erase(0, sent);
+                    }
+                    if (outBuffers[cfd].empty()) {
+                        // close after response (no keep-alive in this scaffold)
+                        close(cfd);
+                        clientRoots.erase(cfd);
+                        parsers.erase(cfd);
+                        outBuffers.erase(cfd);
+                        readyToWrite.erase(cfd);
+                        fds.erase(fds.begin() + i);
+                        --i;
+                    }
                 }
             }
         }
